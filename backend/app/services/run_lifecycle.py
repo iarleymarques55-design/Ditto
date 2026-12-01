@@ -11,6 +11,7 @@ from app.models.run import Run, RunItem, RunLogEntry
 from app.repositories.credential_repository import CredentialRepository
 from app.repositories.repair_repository import RepairRepository
 from app.repositories.run_repository import RunRepository
+from app.services.ai_lesson_service import record_flow_run
 
 # De quanto em quanto tempo quem está rodando uma execução (ou um rascunho do Criar com IA)
 # avisa que continua vivo. Sem aviso por STALE_RUN_MINUTES, o trabalho volta para a fila.
@@ -72,6 +73,9 @@ def finalize(session: Session, run: Run) -> None:
     else:
         run.status = RunStatus.PARTIAL
     run.finished_at = datetime.now(UTC)
+    if run.status in (RunStatus.SUCCEEDED, RunStatus.FAILED):
+        # Se a IA criou esta tarefa, cada execução conta no placar do caminho que ela aprendeu
+        record_flow_run(session, run.flow_id, run.status == RunStatus.SUCCEEDED)
     add_log(
         session,
         run,

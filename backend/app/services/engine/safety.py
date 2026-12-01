@@ -27,3 +27,26 @@ _IRREVERSIBLE = re.compile(
 
 def looks_irreversible(text: str | None) -> bool:
     return bool(text and _IRREVERSIBLE.search(text))
+
+
+# Ações sem volta que um pedido escrito pode autorizar: "envie a mensagem" já é o "pode enviar".
+# Dinheiro e exclusão ficam de fora de propósito: esses sempre passam pela pessoa
+_REQUESTABLE_STEMS = (
+    "envi", "transmit", "confirm", "finaliz", "conclu", "emit", "protocol", "publi", "aprov",
+    "autoriz", "assin", "send", "submit", "approv", "sign",
+)  # fmt: skip
+_WORD = re.compile(r"\w+")
+
+
+def authorized_by_request(button_text: str | None, request: str) -> bool:
+    """O botão sem volta é exatamente o que a pessoa pediu por escrito: toda palavra sem volta
+    dele tem um verbo da mesma família no pedido, e nenhuma é de pagar ou excluir."""
+    words = [match.group(0).casefold() for match in _IRREVERSIBLE.finditer(button_text or "")]
+    if not words:
+        return False
+    asked = _WORD.findall(request.casefold())
+    for word in words:
+        stem = next((stem for stem in _REQUESTABLE_STEMS if word.startswith(stem)), None)
+        if stem is None or not any(item.startswith(stem) for item in asked):
+            return False
+    return True

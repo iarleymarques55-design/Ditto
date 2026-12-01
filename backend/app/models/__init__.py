@@ -1,4 +1,5 @@
 from app.models.ai_draft import AiDraft
+from app.models.ai_lesson import AiLesson
 from app.models.base import Base
 from app.models.credential import Credential
 from app.models.email_verification import EmailVerification
@@ -10,6 +11,7 @@ from app.models.user import User
 
 __all__ = [
     "AiDraft",
+    "AiLesson",
     "Artifact",
     "Base",
     "Credential",

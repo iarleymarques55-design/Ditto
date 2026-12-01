@@ -23,6 +23,7 @@ from app.schemas.flow import (
     VariableResponse,
 )
 from app.services import presenters, storage
+from app.services.ai_lesson_service import record_flow_confirmed
 from app.services.engine import postcondition
 from app.services.templating import safe_relative_path, slugify
 
@@ -302,6 +303,8 @@ class FlowService:
             raise BusinessRuleError("Responda todas as perguntas antes de ativar a tarefa.")
 
         flow.status = FlowStatus.ACTIVE
+        # Se a IA criou esta tarefa, o caminho dela passa a valer como aprovado pela pessoa
+        record_flow_confirmed(self.session, flow.id)
         self.session.commit()
         return self._detail(flow)
 

@@ -11,6 +11,7 @@ from app.services.engine.snapshot import PageElement
 MAX_ELEMENTS = 150
 MAX_TEXT = 120
 MAX_SCREEN_TEXT = 1500
+MAX_LESSON_TEXT = 420
 # O mínimo que ainda deixa a IA navegar quando a tela é enorme
 _MIN_ELEMENTS = 40
 _MIN_SCREEN_TEXT = 600
@@ -161,6 +162,7 @@ def build_explorer_payload(
     screen_text: str = "",
     spreadsheet: bool = False,
     questions_left: int = 0,
+    lessons: Iterable[str] = (),
     secrets: Iterable[str] = (),
 ) -> str:
     """Monta o pedido da IA que cria tarefas. O valor dos campos nunca é coletado (snapshot.py).
@@ -169,6 +171,7 @@ def build_explorer_payload(
     primeiro os elementos menos úteis (menus, depois conteúdo; campos por último), depois os
     dados da tela e por fim parte do texto da tela."""
     protected = _usable(secrets)
+    lessons = [mask_personal_data(scrub(item, protected))[:MAX_LESSON_TEXT] for item in lessons]
     budget = settings.llm_max_payload_chars
     limit, data_limit, text_limit = MAX_ELEMENTS, len(screen_data), MAX_SCREEN_TEXT
     while True:
@@ -187,6 +190,7 @@ def build_explorer_payload(
             screen_text=screen_text[:text_limit],
             spreadsheet=spreadsheet,
             questions_left=questions_left,
+            lessons=lessons,
             protected=protected,
         )
         if len(payload) <= budget:
@@ -218,6 +222,7 @@ def _explorer_json(
     screen_text: str,
     spreadsheet: bool,
     questions_left: int,
+    lessons: list[str],
     protected: list[str],
 ) -> str:
     data = {
@@ -238,6 +243,8 @@ def _explorer_json(
             for item in answers[-10:]
         ],
         "dados_ja_guardados": [_short(item, protected) for item in captured],
+        # O que deu certo e errado em pedidos anteriores desta conta neste site (ai_lesson_service)
+        **({"aprendizados_deste_site": lessons} if lessons else {}),
         "passos_que_ainda_cabem": steps_left,
         "elementos_da_pagina": [
             _without_empty(

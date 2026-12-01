@@ -65,23 +65,38 @@ def _retry_wait(response: httpx.Response) -> float:
     return min(max(wait, 0), _MAX_RETRY_SECONDS)
 
 
+def reasoning_effort() -> str | None:
+    """Quanto o modelo pensa antes de responder. Os modelos que pensam (openai/gpt-oss) gastam
+    tokens do plano nisso: "low" basta para escolher um botão. Outros modelos recusam o campo."""
+    if settings.llm_reasoning_effort:
+        return settings.llm_reasoning_effort
+    return "low" if "gpt-oss" in (settings.llm_model or "") else None
+
+
 class LlmClient:
     """Cliente de uma API compatível com OpenAI. Quem monta o conteúdo é sempre o sanitizador."""
 
+    def __init__(self, max_output_tokens: int | None = None) -> None:
+        self.max_output_tokens = max_output_tokens or settings.llm_max_output_tokens
+
     def _post(self, system: str, user: str) -> httpx.Response:
+        body: dict[str, Any] = {
+            "model": settings.llm_model,
+            "temperature": 0,
+            "max_tokens": self.max_output_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        effort = reasoning_effort()
+        if effort:
+            body["reasoning_effort"] = effort
         return httpx.post(
             f"{settings.llm_base_url.rstrip('/')}/chat/completions",
             headers={"Authorization": f"Bearer {settings.llm_api_key.get_secret_value()}"},
-            json={
-                "model": settings.llm_model,
-                "temperature": 0,
-                "max_tokens": settings.llm_max_output_tokens,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-            },
+            json=body,
             timeout=settings.llm_timeout_seconds,
         )
 
