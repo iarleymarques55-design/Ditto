@@ -1,0 +1,9 @@
+# Obrigatório: este pyproject.toml só configura lint e testes. Se a Vercel o enxergar, ignora o
+# requirements.txt e não instala nenhuma dependência
+pyproject.toml
+
+.env*
+.venv/
+storage/
+tests/
+__pycache__/

@@ -63,7 +63,7 @@ def _bucket_client() -> Any:
 
     # Sessão própria: a sessão padrão do boto3 não é segura entre as linhas de trabalho do worker.
     # Se duas threads criarem o cliente ao mesmo tempo, cada uma fica com o seu, sem problema
-    return boto3.session.Session().client(
+    client = boto3.session.Session().client(
         "s3",
         endpoint_url=settings.s3_endpoint_url,
         region_name=settings.s3_region,
@@ -73,6 +73,14 @@ def _bucket_client() -> Any:
         # minutos: o padrão do botocore é 60 s por tentativa, com até 4 tentativas
         config=Config(connect_timeout=5, read_timeout=30, retries={"max_attempts": 3}),
     )
+    client.meta.events.register("before-call.s3.DeleteObjects", _declare_xml_body)
+    return client
+
+
+def _declare_xml_body(params: dict[str, Any], **_: Any) -> None:
+    """O corpo do apagamento em lote é XML, mas o boto3 não diz isso. A AWS não se importa; o
+    Supabase Storage ignora o corpo sem o cabeçalho e recusa o pedido."""
+    params["headers"]["Content-Type"] = "application/xml"
 
 
 def _object_chunks(body: Any) -> Iterator[bytes]:

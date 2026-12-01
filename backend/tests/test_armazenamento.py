@@ -121,6 +121,23 @@ def test_foto_de_perfil_vai_e_volta_pelo_bucket(
     assert len(chaves_no_bucket()) == 1
 
 
+def test_apagar_em_lote_declara_o_corpo_como_xml(no_bucket: None) -> None:
+    """Sem o Content-Type, o Supabase Storage recusa: "must have required property 'Body'"."""
+    enviados: list[str] = []
+
+    def anotar(request, **_: object) -> None:
+        valor = request.headers.get("Content-Type", b"")
+        enviados.append(valor.decode() if isinstance(valor, bytes) else valor)
+
+    storage.save_bytes("conta-a/exec-1/a.pdf", b"1")
+    storage._bucket_client().meta.events.register_first("before-send.s3.DeleteObjects", anotar)
+
+    storage.delete_tree("conta-a/exec-1")
+
+    assert enviados == ["application/xml"]
+    assert chaves_no_bucket() == []
+
+
 def test_bucket_sem_chaves_nao_inicia() -> None:
     with pytest.raises(ValueError, match="S3_ACCESS_KEY_ID"):
         Settings(s3_bucket="ditto")
