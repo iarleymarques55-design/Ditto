@@ -101,6 +101,15 @@ class AiDraftStatus(StrEnum):
     CANCELED = "canceled"
 
 
+class AiLessonKind(StrEnum):
+    # Um caminho de passos que terminou numa tarefa
+    PATH = "path"
+    # Um botão que não fez nada na tela
+    DEAD_END = "dead_end"
+    # Uma dúvida da IA e a resposta que a pessoa deu
+    ANSWER = "answer"
+
+
 class HelpStatus(StrEnum):
     OPEN = "open"
     ANSWERED = "answered"

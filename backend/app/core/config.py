@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     # Teto do pacote que descreve a tela no Criar com IA. Em sites grandes (Google Agenda), os
     # elementos menos úteis ficam de fora. Num plano pago da IA, pode subir
     llm_max_payload_chars: int = Field(default=14000, ge=4000, le=400000)
+    # Teto da resposta no Criar com IA: uma decisão é um JSON curto. Como o Groq desconta o teto
+    # inteiro do limite por minuto, 2048 ali gastava o dobro do plano sem necessidade
+    llm_explorer_max_output_tokens: int = Field(default=1024, ge=256, le=32768)
+    # Quanto o modelo pensa antes de responder (low, medium, high), nos modelos que aceitam,
+    # como o openai/gpt-oss do Groq. Vazio: "low" nesses modelos e nada nos outros
+    llm_reasoning_effort: Literal["low", "medium", "high"] | None = None
     # Criar tarefa com IA: limite de passos e quanto esperar a pessoa responder uma dúvida
     ai_draft_max_steps: int = 40
     ai_draft_answer_timeout_seconds: int = 600

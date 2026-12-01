@@ -23,10 +23,11 @@ from app.models.enums import AiDraftStatus, StepAction
 from app.repositories.ai_draft_repository import OPEN_STATUSES, AiDraftRepository
 from app.schemas.flow import RecordedStep, RecordingCreate
 from app.services import sanitizer
+from app.services.ai_lesson_service import DraftLearning
 from app.services.engine import capture, postcondition
 from app.services.engine.browser import ItemTabs, goto_after_unblock, host_matches
 from app.services.engine.llm_explorer import ExplorerDecision, LlmExplorer
-from app.services.engine.safety import looks_irreversible
+from app.services.engine.safety import authorized_by_request, looks_irreversible
 from app.services.engine.screen_data import PageReading, ScreenData, read_page
 from app.services.engine.snapshot import PageElement, frame_locator_for
 from app.services.flow_service import FlowService
@@ -46,7 +47,7 @@ _ALLOWED_KEYS = {"Enter", "Tab", "Escape"}
 _TYPING_DELAY_MS = 10
 _PREVIEW_CELLS = 6
 # Perguntas que a própria IA decide fazer. Login, CAPTCHA, clique sem volta e site novo não contam
-_MAX_AI_QUESTIONS = 3
+_MAX_AI_QUESTIONS = 2
 # Tela sem nada costuma estar carregando: o Ditto espera sozinho em vez de perguntar
 _EMPTY_SCREEN_RETRIES = 4
 _EMPTY_SCREEN_WAIT_MS = 1500
@@ -56,6 +57,11 @@ _MIN_COPIED_CHARS = 4
 _FREE_CHOICE = re.compile(
     r"\b(exemplos?|fict[ií]ci[oa]s?|qualquer|quaisquer|aleat[oó]ri[oa]s?|invente|inventar|"
     r"do seu jeito|como quiser|tanto faz|voc[eê] escolhe|escolha voc[eê])\b"
+)
+# Data ou hora que a IA escolheu ("28/11/2026", "10:00", "28 de novembro"): a pessoa revisa no
+# final e não precisa confirmar uma por uma
+_DATE_OR_TIME = re.compile(
+    r"^(\d{1,4}([/.:h-]\d{1,4}){0,2}( ?(am|pm|h))?|\d{1,2} de [a-zç]+( de \d{4})?)$"
 )
 # O pedido fala em guardar dados da tela
 _WANTS_CAPTURE = re.compile(r"\b(guard|captur|copi|extra[ií]|anot)\w*")
@@ -96,7 +102,14 @@ class _Canceled(Exception):
 
 
 class _Failed(Exception):
-    """A criação não tem como seguir. A mensagem aparece no painel."""
+    """A criação não tem como seguir. A mensagem aparece no painel.
+
+    `blame_ai` diz se o erro foi da própria IA (desistiu, não fez passos): só esses tiram ponto
+    do que ela aprendeu. Falta de resposta da IA ou da pessoa não é culpa do aprendizado."""
+
+    def __init__(self, message: str, *, blame_ai: bool = False) -> None:
+        super().__init__(message)
+        self.blame_ai = blame_ai
 
 
 class BrowserUnavailableError(Exception):
@@ -161,6 +174,9 @@ class AiExplorer:
         self.last_fingerprint = ""
         # A aba em que a última espera foi feita: um clique pode abrir outra
         self.settled_page: Page | None = None
+        # O que deu certo e errado em pedidos anteriores neste site (ai_lesson_service.py)
+        self.learning = DraftLearning(session, draft.owner_id, draft.start_url, draft.prompt)
+        self.hints: list[str] = []
 
     # ---------- banco ----------
 
@@ -293,6 +309,8 @@ class AiExplorer:
             # Um texto escondido na página pode "sugerir" o que digitar (injeção de prompt). Mesmo
             # com "dados de exemplo", valor tirado da tela passa pela pessoa
             return False
+        if _DATE_OR_TIME.match(_normalize(value)):
+            return True
         return any(_FREE_CHOICE.search(_normalize(source)) for source in self._person_texts())
 
     def _copied_from_screen(self, value: str) -> bool:
@@ -390,7 +408,9 @@ class AiExplorer:
                 )
                 if not _same(answer, YES_CLICK):
                     return "A pessoa não quis esse clique. Procure um botão com nome."
-            elif looks_irreversible(f"{element.text} {element.label} {element.name}"):
+            elif looks_irreversible(
+                f"{element.text} {element.label} {element.name}"
+            ) and not authorized_by_request(name, " ".join(self._person_texts())):
                 before = None
                 answer = self._ask(
                     f'O botão "{name}" pode não ter volta (pagar, enviar, excluir...). Posso clicar?',
@@ -399,6 +419,7 @@ class AiExplorer:
                 if not _same(answer, YES_CLICK):
                     return "A pessoa não quis esse clique. Se o pedido já foi cumprido, conclua."
             download, changed = self._click(page, locator, before)
+            self.learning.click_result(step["url"], name, changed or download is not None)
             step["action"] = StepAction.CLICK.value
             if download is not None:
                 extension = download.suggested_filename.rsplit(".", 1)[-1].lower()
@@ -584,7 +605,8 @@ class AiExplorer:
         steps = self.draft.steps or []
         if not any(step.get("action") != StepAction.NAVIGATE.value for step in steps):
             raise _Failed(
-                "A IA terminou sem fazer nenhum passo. Descreva o pedido com mais detalhes."
+                "A IA terminou sem fazer nenhum passo. Descreva o pedido com mais detalhes.",
+                blame_ai=True,
             )
         name = (self.draft.name or suggested_name or "Tarefa criada com IA").strip()[:160]
         try:
@@ -597,11 +619,13 @@ class AiExplorer:
         except ValidationError as error:
             logger.warning("Rascunho %s não virou gravação: %s", self.draft.id, error.error_count())
             raise _Failed(
-                "Os passos anotados não formaram uma tarefa válida. Tente de novo."
+                "Os passos anotados não formaram uma tarefa válida. Tente de novo.",
+                blame_ai=True,
             ) from error
 
         self._check_open()
         flow = FlowService(self.session).create_from_recording(self.draft.owner_id, recording)
+        self.learning.succeeded(steps, name, flow.id)
         self._save(
             status=AiDraftStatus.DONE,
             flow_id=flow.id,
@@ -616,6 +640,14 @@ class AiExplorer:
         for item in self.answers:
             if _normalize(item["pergunta"]) == _normalize(question):
                 return f"A pessoa já respondeu isso: {item['resposta']}. Siga com essa resposta."
+        known = self.learning.known_answer(question)
+        if known is not None:
+            # A pessoa deu a mesma resposta em pedidos anteriores neste site: não pergunta de novo
+            self.answers.append({"pergunta": question, "resposta": known})
+            self._save(
+                events=self._event_entry("info", f"Usei a resposta que você já deu antes: {known}")
+            )
+            return f"A pessoa já respondeu isso em pedidos anteriores: {known}. Siga com ela."
         if self.ai_questions >= _MAX_AI_QUESTIONS:
             return (
                 "erro: acabaram as perguntas. Escolha o mais razoável e siga; "
@@ -623,6 +655,7 @@ class AiExplorer:
             )
         self.ai_questions += 1
         answer = self._ask(question, decision.opcoes)
+        self.learning.remember_answer(question, answer)
         return f"A pessoa respondeu: {answer}"
 
     def _missing_capture(self) -> str | None:
@@ -651,7 +684,9 @@ class AiExplorer:
             self._finish(decision.nome_da_tarefa)
             return _DONE
         if decision.acao == "desistir":
-            raise _Failed(f"A IA parou: {decision.motivo or 'não encontrou como seguir.'}")
+            raise _Failed(
+                f"A IA parou: {decision.motivo or 'não encontrou como seguir.'}", blame_ai=True
+            )
         if decision.acao == "perguntar":
             return self._ai_question(decision)
         if decision.acao in {"capturar_tabela", "capturar_valor"}:
@@ -753,6 +788,7 @@ class AiExplorer:
             screen_text=self._remember_screen(reading.text),
             spreadsheet=reading.spreadsheet,
             questions_left=_MAX_AI_QUESTIONS - self.ai_questions,
+            lessons=self.hints,
         )
         return self.llm.decide(payload)
 
@@ -809,10 +845,13 @@ class AiExplorer:
             # A extensão pode ter reiniciado sem o Playwright perceber: a ligação antiga não serve
             raise BrowserUnavailableError from error
         try:
-            self._save(
-                status=AiDraftStatus.RUNNING,
-                events=self._event_entry("info", "Abri uma aba no seu Chrome."),
-            )
+            self.hints = self.learning.hints()
+            opening = "Abri uma aba no seu Chrome."
+            if self.hints:
+                opening += (
+                    f" Usando {len(self.hints)} aprendizados de pedidos anteriores neste site."
+                )
+            self._save(status=AiDraftStatus.RUNNING, events=self._event_entry("info", opening))
             page = tabs.current
             page.goto(self.draft.start_url, wait_until="domcontentloaded")
             self._settle(page)
@@ -826,6 +865,8 @@ class AiExplorer:
         except _Canceled:
             logger.info("Rascunho %s cancelado.", self.draft.id)
         except _Failed as failure:
+            if failure.blame_ai:
+                self.learning.failed()
             self._fail(str(failure))
         except PlaywrightError:
             logger.warning("Rascunho %s: o navegador parou.", self.draft.id, exc_info=True)

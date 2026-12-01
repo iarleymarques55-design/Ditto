@@ -264,7 +264,7 @@ def test_botao_sem_volta_nao_e_clicado_sem_permissao(
     criar_rascunho: Callable[[str, str], uuid.UUID],
     responder: Callable[..., list[str]],
 ) -> None:
-    rascunho_id = criar_rascunho("Abra a declaração e envie.", "/declaracao")
+    rascunho_id = criar_rascunho("Abra a declaração.", "/declaracao")
     perguntas = responder(rascunho_id, "Não clique")
     ia = IaDeRoteiro(no_elemento("Enviar declaração", acao="clicar"), CONCLUIR)
 
@@ -286,12 +286,32 @@ def test_botao_sem_volta_com_permissao_vira_passo(
     criar_rascunho: Callable[[str, str], uuid.UUID],
     responder: Callable[..., list[str]],
 ) -> None:
-    rascunho_id = criar_rascunho("Abra a declaração e envie.", "/declaracao")
+    rascunho_id = criar_rascunho("Abra a declaração.", "/declaracao")
     responder(rascunho_id, "Pode clicar")
     ia = IaDeRoteiro(no_elemento("Enviar declaração", acao="clicar"), CONCLUIR)
 
     rodar(fabrica_sessao, navegador, dono, ia)
 
+    assert portal.submissions == 1
+    assert ler(fabrica_sessao, rascunho_id).status == AiDraftStatus.DONE
+
+
+def test_pedido_que_manda_enviar_nao_pergunta_de_novo(
+    fabrica_sessao: sessionmaker[Session],
+    navegador: Browser,
+    dono: uuid.UUID,
+    portal: Portal,
+    criar_rascunho: Callable[[str, str], uuid.UUID],
+    responder: Callable[..., list[str]],
+) -> None:
+    # "envie" no pedido já é o "pode enviar": perguntar de novo só atrasava
+    rascunho_id = criar_rascunho("Abra a declaração e envie.", "/declaracao")
+    perguntas = responder(rascunho_id)
+    ia = IaDeRoteiro(no_elemento("Enviar declaração", acao="clicar"), CONCLUIR)
+
+    rodar(fabrica_sessao, navegador, dono, ia)
+
+    assert perguntas == []
     assert portal.submissions == 1
     assert ler(fabrica_sessao, rascunho_id).status == AiDraftStatus.DONE
 
@@ -630,7 +650,7 @@ def test_valor_de_exemplo_e_digitado_sem_perguntar(
     assert rascunho.steps[1]["value"] == "222"
 
 
-def test_ia_pergunta_no_maximo_tres_vezes_e_nunca_repete(
+def test_ia_pergunta_no_maximo_duas_vezes_e_nunca_repete(
     fabrica_sessao: sessionmaker[Session],
     navegador: Browser,
     dono: uuid.UUID,
@@ -638,7 +658,7 @@ def test_ia_pergunta_no_maximo_tres_vezes_e_nunca_repete(
     responder: Callable[..., list[str]],
 ) -> None:
     rascunho_id = criar_rascunho("Consulte o CNPJ 111.", "/busca")
-    perguntas = responder(rascunho_id, "A", "B", "C")
+    perguntas = responder(rascunho_id, "A", "B")
     ia = IaDeRoteiro(
         {"acao": "perguntar", "pergunta": "Primeira?", "opcoes": ["A"]},
         {"acao": "perguntar", "pergunta": "primeira?", "opcoes": ["A"]},
@@ -649,11 +669,11 @@ def test_ia_pergunta_no_maximo_tres_vezes_e_nunca_repete(
 
     rodar(fabrica_sessao, navegador, dono, ia)
 
-    assert perguntas == ["Primeira?", "Segunda?", "Terceira?"]
+    assert perguntas == ["Primeira?", "Segunda?"]
     resultados = [pedido["resultado_do_ultimo_passo"] for pedido in ia.pedidos]
     assert "já respondeu isso: A" in resultados[2]
-    assert "acabaram as perguntas" in resultados[5]
-    assert [pedido["perguntas_restantes"] for pedido in ia.pedidos[:2]] == [3, 2]
+    assert "acabaram as perguntas" in resultados[4]
+    assert [pedido["perguntas_restantes"] for pedido in ia.pedidos[:2]] == [2, 1]
 
 
 def test_concluir_sem_guardar_o_dado_pedido_recebe_um_aviso(
