@@ -2,11 +2,12 @@
 
 import re
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from playwright.sync_api import ElementHandle, Locator, Page
+from playwright.sync_api import ElementHandle, Frame, Locator, Page
 from playwright.sync_api import Error as PlaywrightError
 
 from app.core.config import settings
@@ -44,7 +45,9 @@ _PAGE_FINGERPRINT = """() => {
   const text = document.body ? document.body.innerText : '';
   return [location.href, hash(0, text), elements.length, state].join('|');
 }"""
-_POLL_SECONDS = 0.1
+_POLL_SECONDS = 0.15
+# Conferir "a página mudou" lê a página inteira: não compensa fazer isso 10 vezes por segundo
+_PAGE_CHANGED_POLL_SECONDS = 0.25
 
 # Fica no quadro anotando a hora da última mudança (estrutura, texto, abrir e fechar, marcar):
 # conferir depois é uma pergunta só, sem ler o texto da página. Mudança de estilo, como uma
@@ -55,8 +58,32 @@ _QUIET_PROBE = """() => {
   let state = window.__dittoQuiet;
   if (!state) {
     state = { last: performance.now() };
+    // Um elemento que troca o próprio conteúdo ou estado sem parar (relógio, contagem, carrossel,
+    // indicador de "digitando") é a página respirando, e não a resposta à ação: da terceira troca
+    // em 3 s ele deixa de contar. Conteúdo que só vai sendo acrescentado (uma tabela que se
+    // desenha aos poucos) conta sempre: isso é resposta chegando
+    const busy = new WeakMap();
+    const noisy = (node) => {
+      const now = performance.now();
+      const seen = busy.get(node);
+      if (!seen || now - seen.since > 3000) {
+        busy.set(node, { since: now, count: 1 });
+        return false;
+      }
+      seen.count += 1;
+      return seen.count > 2;
+    };
     try {
-      new MutationObserver(() => { state.last = performance.now(); }).observe(document, {
+      new MutationObserver((records) => {
+        for (const record of records) {
+          const repeats = record.type !== 'childList' || record.removedNodes.length > 0;
+          const node = record.type === 'characterData' ? record.target.parentNode : record.target;
+          if (!repeats || !node || !noisy(node)) {
+            state.last = performance.now();
+            return;
+          }
+        }
+      }).observe(document, {
         subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ['class', 'aria-expanded', 'aria-selected', 'aria-checked',
           'aria-pressed', 'aria-busy', 'open', 'hidden', 'disabled'],
@@ -77,17 +104,38 @@ class PageState:
     fingerprint: str
 
 
+# Quadros que se declararam escondidos (anúncio, chat): perguntar a eles de novo, a cada espera,
+# custava uma ida e volta ao Chrome por quadro. Valem por um tempo, porque um quadro pode aparecer
+_HIDDEN_FRAME_SECONDS = 30.0
+_hidden_frames: "weakref.WeakKeyDictionary[Frame, float]" = weakref.WeakKeyDictionary()
+_NEVER_CHANGES = 1e9
+
+
 def _quiet_for(page: Page, limit: float) -> float:
     """Há quanto tempo nenhum quadro muda. Quadro que não responde fica de fora, menos o
     principal: sem resposta dele, a página está trocando de endereço."""
     quiet = limit
+    now = time.monotonic()
     for frame in page.frames:
+        hidden_at = _hidden_frames.get(frame)
+        if hidden_at is not None and now - hidden_at < _HIDDEN_FRAME_SECONDS:
+            continue
         try:
-            quiet = min(quiet, frame.evaluate(_QUIET_PROBE) / 1000)
+            value = frame.evaluate(_QUIET_PROBE)
         except PlaywrightError:
             if frame == page.main_frame:
                 return 0.0
+            continue
+        if value >= _NEVER_CHANGES and frame != page.main_frame:
+            _hidden_frames[frame] = now
+            continue
+        quiet = min(quiet, value / 1000)
     return quiet
+
+
+def seconds_quiet(page: Page, limit: float) -> float:
+    """Há quantos segundos a página não muda (até `limit`)."""
+    return _quiet_for(page, limit)
 
 
 def wait_until_quiet(
@@ -139,7 +187,9 @@ def capture_state(page: Page) -> PageState:
     return PageState("#".join(parts))
 
 
-def _wait_until(condition) -> bool:
+def _wait_until(
+    page: Page, condition: Callable[[], bool], poll_seconds: float = _POLL_SECONDS
+) -> bool:
     deadline = time.monotonic() + settings.postcondition_timeout_ms / 1000
     while True:
         try:
@@ -150,7 +200,11 @@ def _wait_until(condition) -> bool:
             pass
         if time.monotonic() >= deadline:
             return False
-        time.sleep(_POLL_SECONDS)
+        try:
+            # Dormir pelo Playwright mantém os eventos da página chegando (pedidos, downloads)
+            page.wait_for_timeout(poll_seconds * 1000)
+        except PlaywrightError:
+            return False
 
 
 def _comparable(text: str) -> str:
@@ -205,15 +259,19 @@ def check(
     if kind == NONE:
         return True
     if kind == URL_CONTAINS:
-        return _wait_until(lambda: postcondition.get("value", "") in page.url)
+        return _wait_until(page, lambda: postcondition.get("value", "") in page.url)
     if kind == TEXT_VISIBLE:
         return _wait_until(
-            lambda: page.get_by_text(postcondition.get("value", "")).first.is_visible()
+            page, lambda: page.get_by_text(postcondition.get("value", "")).first.is_visible()
         )
     if kind == FIELD_VALUE:
         return locator is not None and _wait_until(
-            lambda: _filled_field_matches(filled, locator, action, value)
+            page, lambda: _filled_field_matches(filled, locator, action, value)
         )
     if kind == PAGE_CHANGED:
-        return _wait_until(lambda: capture_state(page).fingerprint != before.fingerprint)
+        return _wait_until(
+            page,
+            lambda: capture_state(page).fingerprint != before.fingerprint,
+            _PAGE_CHANGED_POLL_SECONDS,
+        )
     return False

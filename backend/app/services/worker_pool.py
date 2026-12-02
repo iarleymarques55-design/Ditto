@@ -70,8 +70,17 @@ class Lane(threading.Thread):
         except Exception:
             logger.exception("A linha de trabalho %s parou com erro.", self.name)
 
+    def _poll_wait(self, last_worked: float) -> float:
+        """Logo depois de uma execução a próxima costuma estar na fila: busca mais rápido por um
+        tempo. Parado há muito, espaça as buscas (cada uma é uma ida ao banco)."""
+        recent = time.monotonic() - last_worked < settings.worker_active_window_seconds
+        if recent:
+            return min(settings.worker_poll_seconds, settings.worker_active_poll_seconds)
+        return settings.worker_poll_seconds
+
     def _loop(self, playwright: Playwright) -> None:
         browser: Browser | None = None
+        last_worked = float("-inf")
         try:
             while not self._stopping.is_set() and self._still_wanted():
                 if browser is None or not browser.is_connected():
@@ -84,8 +93,10 @@ class Lane(threading.Thread):
                     # A ligação com o Chrome caiu: a próxima volta abre outra
                     _close(browser)
                     browser = None
-                elif not worked:
-                    self._stopping.wait(settings.worker_poll_seconds)
+                elif worked:
+                    last_worked = time.monotonic()
+                else:
+                    self._stopping.wait(self._poll_wait(last_worked))
         finally:
             if browser is not None:
                 _close(browser)

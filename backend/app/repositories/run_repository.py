@@ -233,6 +233,10 @@ class RunRepository:
             or 0
         )
 
+    def status_of(self, run_id: uuid.UUID) -> RunStatus | None:
+        """O status de agora no banco, sem travar nem trazer a execução inteira."""
+        return self.session.scalar(select(Run.status).where(Run.id == run_id))
+
     def lock_status(self, run_id: uuid.UUID) -> RunStatus | None:
         """Trava a execução até o próximo commit e devolve o status atual dela no banco. Quem
         cancela também trava antes de mudar: um lado sempre espera o outro terminar."""

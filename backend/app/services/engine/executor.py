@@ -14,7 +14,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from app.core.config import settings
 from app.models.enums import CaptureKind, HelpKind, StepAction
-from app.services.engine import capture, matcher, postcondition
+from app.services.engine import capture, matcher, postcondition, text_input
 from app.services.engine import locator as layer_one
 from app.services.engine.browser import host_matches
 from app.services.engine.llm_repair import LlmRepairer
@@ -37,7 +37,14 @@ _PRELUDE_WAIT_MS = 1000
 _SELECT_BY_VALUE_WAIT_MS = 500
 _TYPING_DELAY_MS = 10
 _QUIET_SECONDS = 0.5
+# Digitar, marcar e escolher quase nunca fazem a página mudar sozinha: o que o site fizer a mais
+# (um pedido), a espera por "pedidos em andamento" já segura
+_QUIET_AFTER_INPUT_SECONDS = 0.15
 _SETTLE_MAX_SECONDS = 4
+# Procurar o elemento: depois deste tempo, só segue esperando se a página ainda está mudando
+_ELEMENT_GRACE_SECONDS = 3.0
+_ELEMENT_POLL_MS = 250
+_STILL_CHANGING_SECONDS = 1.0
 _TRACKED_REQUESTS = {"document", "xhr", "fetch"}
 # Uma leitura aberta há mais que isso é o site "escutando" (Google Agenda, Gmail, chats), e não a
 # resposta à ação: esperar por ela fazia cada passo gastar o tempo máximo
@@ -75,6 +82,7 @@ class StepPlan:
 # Alvo de um passo de teclado que age onde o cursor está, sem procurar elemento
 FOCUSED_TARGET: dict[str, Any] = {"focused": True}
 _KEYBOARD_ACTIONS = {StepAction.FILL, StepAction.PRESS}
+_INPUT_ACTIONS = {StepAction.FILL, StepAction.CHECK, StepAction.SELECT}
 _KEYS_IN_TEXT = {"\t": "Tab", "\n": "Enter"}
 # Só a descrição dos elementos (tipo, id, função, tamanho), nunca o que está escrito neles
 _FOCUS_REPORT = """() => {
@@ -119,6 +127,14 @@ _FOCUS_STATE = """() => {
     '[role=checkbox], [role=radio], [role=switch]'
   )
   return control ? 'control' : 'ok'
+}"""
+# Como o valor aparece na lista de uma caixa de seleção: pelo texto, pelo código ou em nenhum
+_SELECT_MATCH = """(el, wanted) => {
+  if (!el.options) return null
+  const options = [...el.options]
+  if (options.some((o) => o.label === wanted || o.text.trim() === wanted)) return 'label'
+  if (options.some((o) => o.value === wanted)) return 'value'
+  return null
 }"""
 # O site pode levar o cursor para a grade um instante depois do passo anterior
 _FOCUS_WAIT_SECONDS = 3.0
@@ -414,7 +430,8 @@ class StepRunner:
     def _layer_one(self, plan: StepPlan) -> StepOutcome | None:
         """Espera o elemento aparecer antes de concluir que o site mudou: página lenta não é reparo."""
         tried: set[int] = set()
-        deadline = time.monotonic() + settings.element_wait_ms / 1000
+        started = time.monotonic()
+        deadline = started + settings.element_wait_ms / 1000
         first_pass = True
 
         while True:
@@ -439,9 +456,14 @@ class StepRunner:
                     )
 
             first_pass = False
-            if len(tried) == len(plan.targets) or time.monotonic() >= deadline:
+            now = time.monotonic()
+            if len(tried) == len(plan.targets) or now >= deadline:
                 return None
-            self.page.wait_for_timeout(_POLL_MS)
+            # Página que já parou de carregar e não tem o elemento não vai passar a ter: seguir
+            # esperando só atrasaria o reparo (e cada tentativa custa várias idas ao Chrome)
+            if now - started >= _ELEMENT_GRACE_SECONDS and not self._page_is_still_changing():
+                return None
+            self.page.wait_for_timeout(_ELEMENT_POLL_MS)
 
     def _layer_two(self, plan: StepPlan, candidates: list[matcher.Candidate]) -> StepOutcome | None:
         confident = matcher.is_confident(
@@ -466,8 +488,13 @@ class StepRunner:
 
     def _layer_three(self, plan: StepPlan) -> StepOutcome | None:
         prelude: list[dict[str, Any]] = []
+        started = time.monotonic()
 
         for _ in range(MAX_LLM_ROUNDS):
+            # Cada rodada pode esperar a IA (e o limite dela) por até um minuto: sem um teto, um
+            # único passo quebrado seguraria a linha por minutos
+            if time.monotonic() - started >= settings.llm_repair_budget_seconds:
+                return None
             if not self.consume_llm_call():
                 return None
 
@@ -559,8 +586,10 @@ class StepRunner:
         element = layer_one.locate(self.page, target)
         # Um menu que acabou de abrir pode levar um instante para mostrar a opção
         if element is None and target.get("prelude"):
-            self.page.wait_for_timeout(_PRELUDE_WAIT_MS)
-            element = layer_one.locate(self.page, target)
+            deadline = time.monotonic() + _PRELUDE_WAIT_MS / 1000
+            while element is None and time.monotonic() < deadline:
+                self.page.wait_for_timeout(_POLL_MS)
+                element = layer_one.locate(self.page, target)
         return element
 
     def _click(self, element: Locator) -> bool:
@@ -573,13 +602,20 @@ class StepRunner:
             return False
 
     @_timed("settle")
-    def _settle(self) -> None:
+    def _settle(self, quiet_seconds: float = _QUIET_SECONDS) -> None:
         """A pós-condição é quem decide se o passo deu certo: aqui só se decide quanto esperar."""
         postcondition.wait_until_quiet(
             self.page,
             busy=self._waiting_for_site,
-            quiet_seconds=_QUIET_SECONDS,
+            quiet_seconds=quiet_seconds,
             max_seconds=_SETTLE_MAX_SECONDS,
+        )
+
+    def _page_is_still_changing(self) -> bool:
+        return (
+            self._waiting_for_site()
+            or postcondition.seconds_quiet(self.page, _STILL_CHANGING_SECONDS * 5)
+            < _STILL_CHANGING_SECONDS
         )
 
     @_timed("act")
@@ -608,14 +644,29 @@ class StepRunner:
             element.click()
             self.page.keyboard.press("ControlOrMeta+A")
             self.page.keyboard.press("Delete")
-            self.page.keyboard.type(first, delay=_TYPING_DELAY_MS)
+            text_input.enter_text(self.page, first, key_delay_ms=_TYPING_DELAY_MS)
         for piece in rest:
             if piece in _KEYS_IN_TEXT:
                 self.page.keyboard.press(_KEYS_IN_TEXT[piece])
             elif piece:
-                self.page.keyboard.type(piece, delay=_TYPING_DELAY_MS)
+                text_input.enter_text(self.page, piece, key_delay_ms=_TYPING_DELAY_MS)
 
     def _select(self, element: Locator, value: str) -> None:
+        # Uma pergunta só diz como o valor aparece na lista: sem ela, escolher pelo código gastava
+        # os 3 s de espera do rótulo antes de tentar o valor
+        try:
+            match = element.evaluate(_SELECT_MATCH, value)
+        except PlaywrightError:
+            match = None
+        try:
+            if match == "label":
+                element.select_option(label=value, timeout=_LOAD_WAIT_MS)
+                return
+            if match == "value":
+                element.select_option(value=value, timeout=_LOAD_WAIT_MS)
+                return
+        except PlaywrightError:
+            pass
         try:
             element.select_option(label=value, timeout=_LOAD_WAIT_MS)
             return
@@ -630,7 +681,7 @@ class StepRunner:
         """Digita onde o cursor já está. Planilhas como o Excel Online desenham a grade como
         imagem e recebem as teclas num editor escondido: não há campo para mirar."""
         self._bring_to_front_if_hidden()
-        self._settle()
+        self._settle(_QUIET_AFTER_INPUT_SECONDS)
         if plan.irreversible:
             self.before_irreversible()
         if plan.action == StepAction.FILL:
@@ -642,9 +693,12 @@ class StepRunner:
             ]
         else:
             pieces = [(plan.value or "Enter", "")]
+        previous_was_text = False
         for key, text in pieces:
-            # Cada Tab pode levar o cursor para fora da grade: confere antes de cada tecla
-            state = self._wait_for_focus()
+            # Cada Tab pode levar o cursor para fora da grade: confere antes de cada tecla. Uma
+            # tecla logo depois de texto (o Enter de "B1") age onde o texto acabou de entrar
+            state = "ok" if key and previous_was_text else self._wait_for_focus()
+            previous_was_text = not key
             if state != "ok":
                 message = (
                     "O cursor estava num botão, e não onde digitar. A linha parou para não "
@@ -658,8 +712,9 @@ class StepRunner:
             if key:
                 self.page.keyboard.press(key)
             else:
-                self.page.keyboard.type(text, delay=_TYPING_DELAY_MS)
-        self._settle()
+                text_input.enter_text(self.page, text, key_delay_ms=_TYPING_DELAY_MS)
+        # Terminou numa tecla (Enter, Tab): o site pode reagir, como a Caixa de Nome do Excel
+        self._settle(_QUIET_SECONDS if key else _QUIET_AFTER_INPUT_SECONDS)
         return StepOutcome("ok", layer=1)
 
     def _bring_to_front_if_hidden(self) -> None:
@@ -668,7 +723,10 @@ class StepRunner:
         try:
             if self.page.evaluate("document.visibilityState") != "visible":
                 self.page.bring_to_front()
-                self.page.wait_for_timeout(_POLL_MS * 5)
+                # Sai assim que a aba aparece, em vez de esperar um tempo fixo
+                self.page.wait_for_function(
+                    "document.visibilityState === 'visible'", timeout=_POLL_MS * 5
+                )
         except PlaywrightError:
             pass
 
@@ -720,7 +778,9 @@ class StepRunner:
             # Só a regra "o campo ficou com o valor" confere o próprio elemento preenchido
             filled = element.element_handle() if kind == postcondition.FIELD_VALUE else None
             self._act(element, plan)
-            self._settle()
+            self._settle(
+                _QUIET_AFTER_INPUT_SECONDS if plan.action in _INPUT_ACTIONS else _QUIET_SECONDS
+            )
             with self.timing("check"):
                 passed = postcondition.check(
                     self.page,

@@ -50,13 +50,40 @@ def test_espera_a_resposta_que_chega_depois(pagina: Page) -> None:
 
 
 def test_pagina_que_nunca_para_custa_so_o_maximo(pagina: Page) -> None:
+    # Conteúdo novo chegando sem parar (um feed que só cresce) é resposta acontecendo
     pagina.set_content(
-        "<p id='relogio'></p><script>setInterval(() => relogio.textContent = Date.now(), 50)</script>"
+        "<div id='feed'></div><script>setInterval(() => feed.append(document.createElement('p')), 50)</script>"
     )
 
     gasto = _esperar(pagina)
 
     assert MAXIMO - 0.2 <= gasto < MAXIMO + 1
+
+
+def test_relogio_que_troca_o_proprio_texto_nao_segura(pagina: Page) -> None:
+    # Relógio, contagem regressiva e carrossel mudam sozinhos: se contassem, todo passo nesses
+    # sites esperaria o máximo
+    pagina.set_content(
+        "<p id='relogio'></p><script>setInterval(() => relogio.textContent = Date.now(), 50)</script>"
+    )
+    pagina.wait_for_timeout(300)
+
+    gasto = _esperar(pagina)
+
+    assert gasto < QUIETO + 1
+
+
+def test_resposta_da_acao_ainda_conta_ao_lado_de_um_relogio(pagina: Page) -> None:
+    pagina.set_content(
+        "<p id='relogio'></p><p id='situacao'>Salvando</p><script>"
+        "setInterval(() => relogio.textContent = Date.now(), 50);"
+        "setTimeout(() => situacao.textContent = 'Salvo', 700)</script>"
+    )
+    pagina.wait_for_timeout(300)
+
+    _esperar(pagina)
+
+    assert pagina.text_content("#situacao") == "Salvo"
 
 
 def test_animacao_de_estilo_nao_segura(pagina: Page) -> None:
@@ -73,7 +100,7 @@ def test_animacao_de_estilo_nao_segura(pagina: Page) -> None:
 
 def test_mudanca_dentro_de_iframe_tambem_segura(pagina: Page) -> None:
     pagina.set_content(
-        "<iframe srcdoc=\"<p id='r'></p><script>setInterval(() => r.textContent = Date.now(), 50)</script>\"></iframe>"
+        "<iframe srcdoc=\"<div id='r'></div><script>setInterval(() => r.append(document.createElement('p')), 50)</script>\"></iframe>"
     )
     pagina.wait_for_timeout(200)
 

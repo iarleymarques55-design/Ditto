@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Browser, Page
 from playwright.sync_api import Error as PlaywrightError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.core.encryption import decrypt_json
@@ -86,7 +86,16 @@ class RunProcessor:
         self.browser = browser
         self.repairer = repairer
         self.stop = stop
-        self.flow: Flow = session.get(Flow, run.flow_id)
+        # Passos, versões e variáveis de uma vez: sem isso, cada passo buscava as suas versões em
+        # uma consulta própria, e com o banco longe isso somava segundos antes da primeira linha
+        self.flow: Flow = session.get(
+            Flow,
+            run.flow_id,
+            options=[
+                selectinload(Flow.steps).selectinload(Step.versions),
+                selectinload(Flow.variables),
+            ],
+        )
         self.owner: User = session.get(User, run.owner_id)
         self.steps: list[Step] = list(self.flow.steps)
         self.total = len(run.items)
@@ -142,15 +151,15 @@ class RunProcessor:
         )
 
     def _ensure_still_running(self) -> None:
-        """Antes de cada passo: avisa que está vivo e confere se a execução continua sendo
-        deste worker. Cancelada, ou devolvida à fila, ela para aqui."""
-        RunRepository(self.session).touch_heartbeat(self.run.id, datetime.now(UTC))
-        self.session.commit()
-        self.session.refresh(self.run, ["status"])
-        status = self.run.status
+        """Antes de cada passo: confere se a execução continua sendo deste worker. Cancelada, ou devolvida à fila, ela para aqui. O sinal de vida não sai
+        daqui: a linha de aviso (_heartbeat_loop) já o dá a cada 30 s, e uma escrita por passo
+        custava várias idas ao banco."""
+        status = RunRepository(self.session).status_of(self.run.id)
         # Devolve a conexão ao banco: o passo seguinte pode demorar
         self.session.commit()
         if status != RunStatus.RUNNING:
+            if status is not None:
+                self.session.refresh(self.run, ["status"])
             raise _Canceled
 
     def _lock_running(self) -> None:

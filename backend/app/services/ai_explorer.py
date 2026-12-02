@@ -24,7 +24,7 @@ from app.repositories.ai_draft_repository import OPEN_STATUSES, AiDraftRepositor
 from app.schemas.flow import RecordedStep, RecordingCreate
 from app.services import sanitizer
 from app.services.ai_lesson_service import DraftLearning
-from app.services.engine import capture, postcondition
+from app.services.engine import capture, postcondition, text_input
 from app.services.engine.browser import ItemTabs, goto_after_unblock, host_matches
 from app.services.engine.llm_explorer import ExplorerDecision, LlmExplorer
 from app.services.engine.safety import authorized_by_request, looks_irreversible
@@ -573,7 +573,7 @@ class AiExplorer:
             formula_bar.click()
             page.keyboard.press("ControlOrMeta+A")
             page.keyboard.press("Delete")
-            page.keyboard.type(cell.valor, delay=_TYPING_DELAY_MS)
+            text_input.enter_text(page, cell.valor, key_delay_ms=_TYPING_DELAY_MS)
             page.keyboard.press("Enter")
             base = {
                 "action": StepAction.FILL.value,
