@@ -11,7 +11,7 @@ from app.core.config import settings
 # cabem duas vezes (API e worker) nas 100 conexões padrão do Postgres
 engine = create_engine(
     settings.database_url.get_secret_value(),
-    pool_pre_ping=True,
+    pool_pre_ping=settings.db_pre_ping,
     pool_size=10,
     max_overflow=20,
     pool_timeout=30,

@@ -38,6 +38,8 @@ from app.services.worker_tasks import (
 logger = logging.getLogger("ditto.worker")
 
 _MAINTENANCE_SECONDS = 60
+# As agendas disparam no minuto: olhar o banco a cada volta (2 s) era trabalho à toa
+_SCHEDULES_SECONDS = 10
 _PURGE_SECONDS = 10 * 60
 # Ao desligar, quanto esperar (no total) as linhas devolverem as execuções à fila. O Docker
 # precisa esperar mais que isso antes de derrubar o processo (stop_grace_period no compose)
@@ -104,6 +106,7 @@ class MainLoop:
     pool: Pool
     alive_file: Path = WORKER_ALIVE_FILE
     last_maintenance: float = float("-inf")
+    last_schedules: float = float("-inf")
 
     def tick(self, now: float) -> None:
         mark_alive(self.alive_file)
@@ -114,8 +117,10 @@ class MainLoop:
                     expire_help_requests(session)
                     fail_stale_drafts(session)
                 self.last_maintenance = now
-            with self.session_factory() as session:
-                fire_due_schedules(session)
+            if now - self.last_schedules >= _SCHEDULES_SECONDS:
+                with self.session_factory() as session:
+                    fire_due_schedules(session)
+                self.last_schedules = now
             self.pool.refresh()
         except Exception:
             # O banco pode ter caído por um instante: tenta de novo na próxima volta

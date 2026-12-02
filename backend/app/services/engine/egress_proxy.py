@@ -11,6 +11,7 @@ import select
 import socket
 import sys
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -26,6 +27,10 @@ _MAX_LINE_BYTES = 8 * 1024
 _HOP_BY_HOP = {"proxy-connection", "proxy-authorization", "connection", "keep-alive"}
 
 Policy = Callable[[str, str], bool]
+# Os endereços já conferidos de um nome valem por pouco tempo: sem isso, cada conexão do navegador
+# (são dezenas por página) refazia a consulta de DNS. O IP é o mesmo que foi conferido, então o
+# DNS rebinding continua barrado
+_DNS_CACHE_SECONDS = 30.0
 
 
 def is_public_address(address: str) -> bool:
@@ -62,6 +67,8 @@ def _relay(first: socket.socket, second: socket.socket) -> None:
 
 class _Handler(BaseHTTPRequestHandler):
     policy: Policy = default_policy
+    # Um por proxy (EgressProxy cria a classe): nunca divide respostas entre políticas diferentes
+    dns_cache: dict[tuple[str, int], tuple[float, list[str]]] = {}
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *_args: object) -> None:
@@ -79,8 +86,21 @@ class _Handler(BaseHTTPRequestHandler):
         # pareceria sucesso. Fechar sem responder vira erro de rede, que é o que aconteceu.
         self.close_connection = True
 
-    def _connect_upstream(self, host: str, port: int) -> socket.socket | None:
+    def _allowed_addresses(self, host: str, port: int) -> list[str]:
+        cache: dict[tuple[str, int], tuple[float, list[str]]] = type(self).dns_cache
+        now = time.monotonic()
+        cached = cache.get((host, port))
+        if cached is not None and now - cached[0] < _DNS_CACHE_SECONDS:
+            return cached[1]
         addresses = resolve_allowed(host, port, type(self).policy)
+        if addresses:
+            if len(cache) > 512:
+                cache.clear()
+            cache[(host, port)] = (now, addresses)
+        return addresses
+
+    def _connect_upstream(self, host: str, port: int) -> socket.socket | None:
+        addresses = self._allowed_addresses(host, port)
         if not addresses:
             logger.warning("Conexão bloqueada pelo filtro de saída.")
             return None
@@ -204,7 +224,9 @@ class _ProxyServer(ThreadingHTTPServer):
 
 class EgressProxy:
     def __init__(self, policy: Policy = default_policy) -> None:
-        handler = type("EgressHandler", (_Handler,), {"policy": staticmethod(policy)})
+        handler = type(
+            "EgressHandler", (_Handler,), {"policy": staticmethod(policy), "dns_cache": {}}
+        )
         self._server = _ProxyServer(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
         self._stop_lock = threading.Lock()

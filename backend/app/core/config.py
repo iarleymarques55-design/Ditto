@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     llm_model: str | None = None
     llm_max_calls_per_run: int = 5
     llm_timeout_seconds: float = 30.0
+    # Quanto tempo, no máximo, um passo quebrado pode gastar tentando se reparar com a IA antes
+    # de pedir ajuda à pessoa
+    llm_repair_budget_seconds: float = Field(default=45.0, ge=5.0, le=600.0)
     # Teto da resposta da IA (uma decisão em JSON). Sem ele, o Groq conta o máximo do modelo
     # no limite de tokens do plano e recusa a página inteira com "413 Payload Too Large"
     llm_max_output_tokens: int = Field(default=2048, ge=256, le=32768)
@@ -101,7 +104,14 @@ class Settings(BaseSettings):
     # Só para os testes com o portal local: em produção o worker nunca acessa a rede interna
     allow_private_networks: bool = False
 
+    # Com o worker parado, quanto esperar entre uma busca de trabalho e outra
     worker_poll_seconds: float = 2.0
+    # Logo depois de uma execução, a próxima costuma estar na fila: busca mais rápido por um tempo
+    worker_active_poll_seconds: float = Field(default=0.5, gt=0)
+    worker_active_window_seconds: float = 60.0
+    # Antes de usar uma conexão do banco, confere se ela ainda está viva (uma ida e volta a mais).
+    # Com o banco longe do worker, desligar no worker poupa tempo: pool_recycle troca as velhas
+    db_pre_ping: bool = True
     # Sem a extensão: quantas execuções rodam ao mesmo tempo, cada uma com o seu Chromium
     worker_concurrency: int = Field(default=1, ge=1, le=16)
     # Com a extensão: quantas contas são atendidas ao mesmo tempo (uma linha de trabalho cada)

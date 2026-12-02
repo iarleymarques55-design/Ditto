@@ -34,9 +34,19 @@ def _weak_selectors(page: Page | Frame, target: dict[str, Any]) -> Iterator[Loca
         yield page.locator(target["css"])
 
 
+# Um elemento só, e visível (com tamanho e sem visibility:hidden, como o Playwright entende):
+# contar e perguntar se aparece eram duas idas ao Chrome por seletor e por quadro
+_ONE_VISIBLE = """(elements) => {
+  if (elements.length !== 1) return false
+  const box = elements[0].getBoundingClientRect()
+  if (!(box.width > 0 && box.height > 0)) return false
+  return getComputedStyle(elements[0]).visibility !== 'hidden'
+}"""
+
+
 def _single_visible(locator: Locator) -> bool:
     try:
-        return locator.count() == 1 and locator.is_visible()
+        return bool(locator.evaluate_all(_ONE_VISIBLE))
     except PlaywrightError:
         # Seletor CSS inválido ou página navegando: não é um elemento encontrado
         return False
